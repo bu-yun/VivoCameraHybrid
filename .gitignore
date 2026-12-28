@@ -1,0 +1,15 @@
+# Build output
+/build/
+*.apk
+*.idsig
+
+# Local signing key (never commit your private/release keystore)
+*.keystore
+*.jks
+
+# IDE / OS
+.idea/
+.vscode/
+*.user
+Thumbs.db
+.DS_Store
