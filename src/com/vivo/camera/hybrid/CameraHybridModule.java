@@ -2,9 +2,15 @@ package com.vivo.camera.hybrid;
 
 import android.util.Log;
 import android.util.Size;
+import android.os.Process;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -16,8 +22,12 @@ import de.robv.android.xposed.XposedHelpers;
 /**
  * V2415A camera hybrid for LSPosed.
  *
- * Base profile: the native PD2419 feature profile is kept active so the camera
- * keeps its PD2419 behaviour, including 4K120 and the advanced video options.
+ * Base profile: this module supplies the PD2419 feature profile inside the
+ * camera process itself, so a separate resetprop/KernelSU property module is
+ * no longer required. The spoof only affects Java reads of
+ * ro.product.model.bbk in com.android.camera. It keeps the camera's PD2419
+ * behaviour, including 4K120 and the advanced video options.
+ *
  * On top of that this module ports the PD2454-style 4K Live Photo path to the
  * photo module:
  *
@@ -37,22 +47,48 @@ import de.robv.android.xposed.XposedHelpers;
  * Trade-off: the motion-photo MP4 is 3840x2160 H.264 but has no EIS. The still
  * photo is unaffected, as are normal photo/video modes and PD2419 video
  * features. Everything here is gated to photo mode + live setting "2".
+ *
+ * Diagnostics: key events and errors are also appended to a small, bounded
+ * file under the camera app's private files directory
+ * (files/vivo_camera_hybrid/hybrid.log). The log rotates to one .1 backup,
+ * is capped per line and per process, and never records images or file paths
+ * from the user's gallery.
  */
 public class CameraHybridModule implements IXposedHookLoadPackage {
     private static final String TAG = "CameraHybrid";
+    private static final String MODULE_VERSION = "1.1.3";
     private static final String PKG = "com.android.camera";
+    private static final String SUPPORTED_MODEL = "V2415A";
+    private static final String MODEL_BBK_PROP = "ro.product.model.bbk";
     private static final String TARGET_PROFILE = "PD2419";
+    private static final String CAMERA_SYSTEM_PROPERTIES = "com.android.camera.utils.SystemProperties";
     private static final String FC_COMMON = "com.android.camera.featureconfig.FeatureConfig_common";
     private static final String FM = "com.android.camera.featureconfig.FeatureManager";
     private static final String LIVE_ADDITION = "com.android.camera.additionnew.livephoto.LivePhotoAddition";
     private static final String EIS_ADDITION = "com.android.camera.additionnew.eis.EisAddition";
     private static final String LIVE_STATE_KEY = "pre_camera_live_photo_ui_state";
 
+    // Diagnostics are deliberately tiny and bounded: at most two 128 KiB
+    // files (current + one backup), at most 512 chars per line, and a
+    // per-process line budget so a broken hook loop cannot fill the disk.
+    private static final long MAX_LOG_BYTES = 128L * 1024L;
+    private static final int MAX_LINE_CHARS = 512;
+    private static final int MAX_INFO_LINES_PER_PROCESS = 96;
+    private static final int MAX_ERROR_LINES_PER_PROCESS = 96;
+    private static final File LOG_DIR = new File("/data/user/" + (Process.myUid() / 100000)
+            + "/com.android.camera/files/vivo_camera_hybrid");
+    private static final File LOG_FILE = new File(LOG_DIR, "hybrid.log");
+    private static final File OLD_LOG_FILE = new File(LOG_DIR, "hybrid.log.1");
+    private static final Object FILE_LOCK = new Object();
+    private static final AtomicInteger sInfoLines = new AtomicInteger();
+    private static final AtomicInteger sErrorLines = new AtomicInteger();
+
     private static boolean sInitialized = false;
     private static final AtomicInteger sCapabilityLogs = new AtomicInteger();
     private static final AtomicInteger sConfigLogs = new AtomicInteger();
     private static final AtomicInteger sSizeLogs = new AtomicInteger();
     private static final AtomicInteger sEisLogs = new AtomicInteger();
+    private static final AtomicInteger sSpoofLogs = new AtomicInteger();
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
@@ -60,9 +96,13 @@ public class CameraHybridModule implements IXposedHookLoadPackage {
             return;
         }
 
-        final String profile = readSystemProperty("ro.product.model.bbk", "");
-        if (!TARGET_PROFILE.equals(profile)) {
-            log("skip: ro.product.model.bbk=" + profile + " (module requires " + TARGET_PROFILE + ")");
+        // Read the real properties before installing the in-process spoof.
+        final String realModel = readSystemProperty("ro.product.model", "");
+        final String originalProfile = readSystemProperty(MODEL_BBK_PROP, "");
+        final String androidRelease = readSystemProperty("ro.build.version.release", "?");
+        if (!realModel.toUpperCase().contains(SUPPORTED_MODEL)) {
+            warn("model", "skip: device model=" + realModel + " (module supports " + SUPPORTED_MODEL
+                    + " only; camera profile=" + originalProfile + ", android=" + androidRelease + ")");
             return;
         }
 
@@ -72,9 +112,15 @@ public class CameraHybridModule implements IXposedHookLoadPackage {
             }
             sInitialized = true;
         }
-        log("init pkg=" + lpparam.packageName + " process=" + lpparam.processName + " profile=" + profile);
+        log("init module=" + MODULE_VERSION + " pkg=" + lpparam.packageName
+                + " process=" + lpparam.processName + " android=" + androidRelease
+                + " device=" + realModel + " originalProfile=" + originalProfile
+                + " -> injectedProfile=" + TARGET_PROFILE + " log=" + LOG_FILE.getAbsolutePath());
         final ClassLoader cl = lpparam.classLoader;
 
+        hookSafely("modelProfileSpoof", new Runnable() {
+            @Override public void run() { hookModelProfile(cl); }
+        });
         hookSafely("isSupportHighSpecsLivePhoto", new Runnable() {
             @Override public void run() { hookHighSpecsLivePhoto(cl); }
         });
@@ -90,18 +136,164 @@ public class CameraHybridModule implements IXposedHookLoadPackage {
         hookSafely("getEisSessionParam", new Runnable() {
             @Override public void run() { hookEisSessionParam(cl); }
         });
+        log("init complete module=" + MODULE_VERSION);
+    }
+
+    /**
+     * Make the camera select FeatureConfig_PD2419 without modifying the real
+     * system property. The camera's own SystemProperties wrapper and the
+     * framework method it invokes are both hooked, so the override also works
+     * if a camera build calls android.os.SystemProperties directly.
+     */
+    private static void hookModelProfile(ClassLoader cl) {
+        installModelPropertyHook("android.os.SystemProperties", cl);
+        installModelPropertyHook(CAMERA_SYSTEM_PROPERTIES, cl);
+    }
+
+    private static void installModelPropertyHook(final String className, ClassLoader cl) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(className, cl);
+            XposedBridge.hookAllMethods(cls, "get", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args == null || param.args.length < 1
+                            || !MODEL_BBK_PROP.equals(param.args[0])) {
+                        return;
+                    }
+                    param.setResult(TARGET_PROFILE);
+                    if (allow(sSpoofLogs, 4)) {
+                        debug("profile spoof: " + className + ".get(" + MODEL_BBK_PROP + ") -> "
+                                + TARGET_PROFILE);
+                    }
+                }
+            });
+            debug("hooked property provider " + className);
+        } catch (Throwable t) {
+            error("propertyHook", "hook " + className + " failed", t);
+        }
     }
 
     private static void hookSafely(String name, Runnable action) {
         try {
             action.run();
         } catch (Throwable t) {
-            log("hook " + name + " failed: " + Log.getStackTraceString(t));
+            error("hookSetup", "hook " + name + " failed", t);
         }
     }
 
     private static void log(String msg) {
         Log.i(TAG, msg);
+        writeDiag("I", msg);
+    }
+
+    private static void warn(String scope, String msg) {
+        final String line = "[" + scope + "] " + msg;
+        Log.w(TAG, line);
+        writeDiag("W", line);
+    }
+
+    private static void error(String scope, String msg, Throwable t) {
+        final String prefix = "[" + scope + "] " + msg;
+        Log.e(TAG, prefix, t);
+        writeDiag("E", prefix + (t == null ? "" : " | " + briefThrowable(t)));
+    }
+
+    /**
+     * Append one bounded diagnostic line. File errors are swallowed to Log.e
+     * only: diagnostics must never be able to break the camera process.
+     */
+    private static void writeDiag(String level, String msg) {
+        final boolean errorLevel = "E".equals(level) || "W".equals(level);
+        final AtomicInteger budget = errorLevel ? sErrorLines : sInfoLines;
+        final int limit = errorLevel ? MAX_ERROR_LINES_PER_PROCESS : MAX_INFO_LINES_PER_PROCESS;
+        if (budget.incrementAndGet() > limit) {
+            return;
+        }
+        try {
+            final String timestamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+                    .format(new Date());
+            final String text = timestamp + " " + level + " " + oneLine(msg) + "\n";
+            final byte[] data = text.getBytes("UTF-8");
+            synchronized (FILE_LOCK) {
+                if (!LOG_DIR.isDirectory() && !LOG_DIR.mkdirs()) {
+                    return;
+                }
+                if (LOG_FILE.exists() && LOG_FILE.length() + data.length > MAX_LOG_BYTES) {
+                    rotateDiagLocked();
+                }
+                final FileOutputStream out = new FileOutputStream(LOG_FILE, true);
+                try {
+                    out.write(data);
+                    out.flush();
+                } finally {
+                    try {
+                        out.close();
+                    } catch (Throwable ignored) {
+                        // Best effort only.
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            // Never call log()/error() from here: that could recurse forever.
+            Log.e(TAG, "diagnostic file write failed", t);
+        }
+    }
+
+    private static void rotateDiagLocked() {
+        try {
+            if (OLD_LOG_FILE.exists()) {
+                OLD_LOG_FILE.delete();
+            }
+            if (!LOG_FILE.renameTo(OLD_LOG_FILE)) {
+                // Rename can fail on unusual filesystems; dropping the current
+                // file still preserves the hard size bound.
+                LOG_FILE.delete();
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "diagnostic log rotation failed", t);
+        }
+    }
+
+    private static String oneLine(String msg) {
+        if (msg == null) {
+            return "";
+        }
+        String flat = msg.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ');
+        if (flat.length() > MAX_LINE_CHARS) {
+            flat = flat.substring(0, MAX_LINE_CHARS) + "...[truncated]";
+        }
+        return flat;
+    }
+
+    private static String briefThrowable(Throwable t) {
+        final StringBuilder sb = new StringBuilder();
+        Throwable current = t;
+        for (int depth = 0; current != null && depth < 3; depth++) {
+            if (depth > 0) {
+                sb.append(" <- ");
+            }
+            sb.append(current.getClass().getName());
+            final String message = current.getMessage();
+            if (message != null && message.length() > 0) {
+                sb.append(": ").append(message);
+            }
+            current = current.getCause();
+        }
+        final StackTraceElement[] frames = t.getStackTrace();
+        if (frames != null && frames.length > 0) {
+            sb.append(" @ ");
+            final int shown = Math.min(frames.length, 4);
+            for (int i = 0; i < shown; i++) {
+                if (i > 0) {
+                    sb.append(" < ");
+                }
+                sb.append(frames[i].toString());
+            }
+            if (frames.length > shown) {
+                sb.append(" < ...");
+            }
+        }
+        return sb.toString();
     }
 
     /** Runtime events are budgeted so normal camera use does not spam logcat. */
@@ -116,7 +308,7 @@ public class CameraHybridModule implements IXposedHookLoadPackage {
             Object value = get.invoke(null, key, def);
             return value == null ? def : String.valueOf(value);
         } catch (Throwable t) {
-            log("readSystemProperty(" + key + ") failed: " + t);
+            error("props", "readSystemProperty(" + key + ") failed", t);
             return def;
         }
     }
@@ -181,7 +373,9 @@ public class CameraHybridModule implements IXposedHookLoadPackage {
                         debug("getLivePhotoConfig: injected 4K live config (cache=15,fps=24,version=1)");
                     }
                 } catch (Throwable t) {
-                    log("getLivePhotoConfig hook error: " + Log.getStackTraceString(t));
+                    if (allow(sConfigLogs, 8)) {
+                        error("getLivePhotoConfig", "hook error", t);
+                    }
                 }
             }
         });
@@ -228,7 +422,7 @@ public class CameraHybridModule implements IXposedHookLoadPackage {
                     }
                 } catch (Throwable t) {
                     if (allow(sSizeLogs, 12)) {
-                        log("getLivePhotoRecordSizeV1 hook error: " + Log.getStackTraceString(t));
+                        error("getLivePhotoRecordSizeV1", "hook error", t);
                     }
                 }
             }
@@ -251,7 +445,7 @@ public class CameraHybridModule implements IXposedHookLoadPackage {
                     live4k = isPhoto4kLive(param.thisObject);
                 } catch (Throwable t) {
                     if (allow(sEisLogs, 16)) {
-                        log("getEisSessionParam state check error: " + Log.getStackTraceString(t));
+                        error("getEisSessionParam", "state check error", t);
                     }
                     return;
                 }
